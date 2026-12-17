@@ -115,6 +115,73 @@ static void controller_setup(void)
 }
 #endif
 
+#ifdef __SWITCH__
+/* Rumble through libnx, not SDL (as in SSX3NX). SDL's Switch driver sets up
+ * vibration only for players 2-8 at init, with the style each controller
+ * had then; player 1's handle is filled in only by SDL's own controller
+ * applet, which is never run here, so player 1 never vibrated, and a
+ * controller connected or changed after boot got a stale handle. Here each
+ * player's handles are set up from the style it has now and re-done when it
+ * changes; port 0 drives player 1 and the handheld controls (what SDL reads
+ * for it). A Switch Lite's built-in controls have no rumble motor.
+ * Xbox left motor (the big, low one) -> low band; right motor -> high band. */
+typedef struct {
+    u32 style;                          /* style tag the handles are for, 0 none */
+    int count;
+    HidVibrationDeviceHandle h[2];
+} NpadRumble;
+static NpadRumble s_rumble[9];          /* No1..No8, then Handheld */
+static Uint32 s_rumble_at[4];
+static int s_rumble_on[4];
+
+static void npad_vibrate(HidNpadIdType id, float lo, float hi)
+{
+    static const u32 tags[5] = { HidNpadStyleTag_NpadFullKey, HidNpadStyleTag_NpadHandheld,
+                                 HidNpadStyleTag_NpadJoyDual, HidNpadStyleTag_NpadJoyLeft,
+                                 HidNpadStyleTag_NpadJoyRight };
+    NpadRumble *r = &s_rumble[id == HidNpadIdType_Handheld ? 8 : (int)id];
+    u32 set = hidGetNpadStyleSet(id), tag = 0;
+    HidVibrationValue v[2];
+    int k;
+    for (k = 0; k < 5 && !tag; k++)
+        if (set & tags[k]) tag = tags[k];
+    if (!tag) return;                   /* nothing there (or no motors) */
+    if (r->style != tag) {
+        int n = (tag == HidNpadStyleTag_NpadJoyLeft || tag == HidNpadStyleTag_NpadJoyRight) ? 1 : 2;
+        Result rc = hidInitializeVibrationDevices(r->h, n, id, (HidNpadStyleTag)tag);
+        r->style = R_SUCCEEDED(rc) ? tag : 0;
+        r->count = n;
+        fprintf(stderr, "[PAD] rumble: npad %d style 0x%x, %d motor(s)%s\n",
+                (int)id, (unsigned)tag, n, R_SUCCEEDED(rc) ? "" : " -- could not be set up");
+        if (!r->style) return;
+    }
+    for (k = 0; k < r->count; k++) {
+        v[k].amp_low = lo;
+        v[k].freq_low = 160.0f;
+        v[k].amp_high = hi;
+        v[k].freq_high = 320.0f;
+    }
+    hidSendVibrationValues(r->h, v, r->count);
+}
+
+static void port_vibrate(DWORD port, WORD left, WORD right)
+{
+    float lo = (float)left / 65535.0f, hi = (float)right / 65535.0f;
+    npad_vibrate((HidNpadIdType)(HidNpadIdType_No1 + port), lo, hi);
+    if (port == 0) npad_vibrate(HidNpadIdType_Handheld, lo, hi);
+    s_rumble_on[port] = left || right;
+    s_rumble_at[port] = SDL_GetTicks();
+}
+
+/* XInput holds a level until the next call; the SDL path stopped it after
+ * 10 s in case the game never sends the stop. Kept. */
+static void rumble_timeout(DWORD port)
+{
+    if (s_rumble_on[port] && SDL_GetTicks() - s_rumble_at[port] > 10000u)
+        port_vibrate(port, 0, 0);
+}
+#endif
+
 static SHORT axis(SDL_GameController *c, SDL_GameControllerAxis a, int flip)
 {
     int v = SDL_GameControllerGetAxis(c, a);
@@ -153,6 +220,7 @@ DWORD XInputGetState(DWORD idx, XINPUT_STATE *st)
     c = s_pad[idx];
 #ifdef __SWITCH__
     if (idx == 0) npad_log();
+    rumble_timeout(idx);
     if (c && !npad_connected(idx)) c = NULL;
     if (!c) s_chord_held[idx] = 0;
 #endif
@@ -212,11 +280,18 @@ DWORD XInputSetState(DWORD idx, XINPUT_VIBRATION *v)
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     if (idx >= 4 || !v || !s_lock) return r;
     SDL_LockMutex(s_lock);
+#ifdef __SWITCH__
+    if (npad_connected(idx)) {
+        port_vibrate(idx, v->wLeftMotorSpeed, v->wRightMotorSpeed);
+        r = ERROR_SUCCESS;
+    }
+#else
     if (s_pad[idx]) {
         /* Held until the next call, as XInput does (SDL needs a duration). */
         SDL_GameControllerRumble(s_pad[idx], v->wLeftMotorSpeed, v->wRightMotorSpeed, 10000);
         r = ERROR_SUCCESS;
     }
+#endif
     SDL_UnlockMutex(s_lock);
     return r;
 }

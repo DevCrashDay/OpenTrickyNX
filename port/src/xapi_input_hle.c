@@ -49,17 +49,21 @@ extern __thread uint32_t g_eax;
 #endif
 uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 
-/* xboxrecomp/src/input -- declared here rather than including its header,
- * which pulls in the platform's Xbox-flavoured winnt definitions. */
+/* The guest's XINPUT_STATE layout (Xbox: analog face buttons). */
 typedef struct {
     WORD  wButtons;
     BYTE  bAnalogButtons[8];
     SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY;
 } hle_pad_t;
 typedef struct { DWORD dwPacketNumber; hle_pad_t Gamepad; } hle_state_t;
-typedef struct { WORD wLeftMotorSpeed, wRightMotorSpeed; } hle_vib_t;
-DWORD xbox_InputGetState(DWORD dwPort, hle_state_t *pState);
-DWORD xbox_InputSetState(DWORD dwPort, const hle_vib_t *pVibration);
+
+/* Pads are probed and rumbled through the host's XInput, the same calls
+ * controls.c reads them with (Windows XInput; on Linux and the Switch,
+ * port/src/posix/ot_pad.c). xboxrecomp's xbox_InputGetState/SetState were
+ * used before: on the SDL builds their controller list is filled only by
+ * xbox_InputInit, which nothing calls, so ports 1-3 never showed up (no
+ * two-player choice) and rumble went nowhere. */
+#include <xinput.h>
 
 #define XPP_TYPE_GAMEPAD   0x0017FB40u   /* g_DeviceType_Gamepad */
 #define NPORTS             4
@@ -91,9 +95,9 @@ static int pad_connected(unsigned port)
 {
     DWORD now = GetTickCount();
     if (g_pad_present[port] || now - g_pad_checked[port] >= 1000) {
-        hle_state_t s;
+        XINPUT_STATE s;
         g_pad_checked[port] = now;
-        g_pad_present[port] = (xbox_InputGetState(port, &s) == 0);
+        g_pad_present[port] = (XInputGetState(port, &s) == ERROR_SUCCESS);
     }
     return g_pad_present[port];
 }
@@ -388,10 +392,11 @@ void sub_00180BFA(void)   /* XInputSetState -- rumble, completed at once */
     uint32_t h = MEM32(g_esp + 4), fb = MEM32(g_esp + 8);
     int port = port_of(h);
     if (port >= 0 && fb) {
-        hle_vib_t v;
-        v.wLeftMotorSpeed  = MEM16(fb + 0x42);
+        XINPUT_VIBRATION v;
+        v.wLeftMotorSpeed  = MEM16(fb + 0x42);   /* after the 0x42-byte feedback header */
         v.wRightMotorSpeed = MEM16(fb + 0x44);
-        xbox_InputSetState((DWORD)port, &v);
+        if (host_input_enabled())
+            XInputSetState((DWORD)port, &v);
         MEM32(fb + 0) = 0;       /* Header.dwStatus: done (the title polls it) */
     }
     hle_return(port >= 0 ? ERR_IO_PENDING : ERR_NOT_CONNECTED, 8);
