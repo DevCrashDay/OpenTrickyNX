@@ -442,8 +442,40 @@ static int near_box(const Box *e, const Box *q)
     return q->x0 <= e->x1 + gap && q->x1 >= e->x0 - gap;
 }
 
+/* The width joins are measured against: the view's, but never under its 4:3
+ * width (height x 4/3). Side-by-side split screen gives each player a 320x480
+ * view, where the title draws its HUD at the one-player size: against 320, a
+ * trick's points box (about 225 wide with its end caps) was over the limit,
+ * so its body and caps were anchored apart (body in the middle, caps thrown
+ * to the view's edges). One player (640x480) and top/bottom views as before. */
+static float join_width(const View *v)
+{
+    float w43 = v->h * (4.0f / 3.0f);
+    return v->w > w43 ? v->w : w43;
+}
+
+/* Split screen (a view narrower than its 4:3 width) only: two pieces on one
+ * line may join as text when their heights are alike (within 1.6: a string's
+ * glyphs, a banner's body and caps), or when the smaller is text (records of
+ * the 0x1A2AB0 quads only: strings and digits) inside the larger's columns
+ * (a banner's digits on its body). There the trick's points box appears
+ * beside player 1's Tricky gauge, whose logo letters (0x1A2AC8 sprites, as
+ * the box's body) bob one by one: on the box's rows they joined the box and
+ * were drawn at its anchor, apart from the gauge ("t  y" left on the gauge,
+ * "rick" up beside the box). qa / qb: the element is text only. */
+static int line_mates(const Box *a, const Box *b, const View *v, int qa, int qb)
+{
+    const Box *lo, *hi;
+    int qlo;
+    float ha = a->y1 - a->y0, hb = b->y1 - b->y0;
+    if (v->w >= v->h * (4.0f / 3.0f) - 1.0f) return 1;
+    if (ha <= hb) { lo = a; hi = b; qlo = qa; } else { lo = b; hi = a; qlo = qb; }
+    if ((hi->y1 - hi->y0) <= 1.6f * (lo->y1 - lo->y0)) return 1;
+    return qlo && lo->x0 >= hi->x0 - 2.0f && lo->x1 <= hi->x1 + 2.0f;
+}
+
 /* Two elements join when the same HUD call drew them, the union stays well
- * under the view's width (nothing chains across the screen) and
+ * under the view's 4:3 width (nothing chains across the screen) and
  *   - they are text on the same rows, a glyph's gap apart (both text-high:
  *     a tall bar must not pull its neighbours in), or
  *   - they are stacked: overlapping columns, a small gap apart (24 px; 16 with
@@ -451,8 +483,9 @@ static int near_box(const Box *e, const Box *q)
  *     its end caps, the Tricky gauge and its logo), so that a panel keeps
  *     one anchor when the HUD is made smaller; with XBOX_FIX_HUD_ANCHOR not
  *     when they only touch at a corner. */
-static int joinable(const Box *a, const Box *b, float vw)
+static int joinable(const Box *a, const Box *b, const View *v, int qa, int qb)
 {
+    float vw = join_width(v);
     float x0 = a->x0 < b->x0 ? a->x0 : b->x0, x1 = a->x1 > b->x1 ? a->x1 : b->x1;
     float gy = a->y0 > b->y1 ? a->y0 - b->y1 : b->y0 > a->y1 ? b->y0 - a->y1 : 0.0f;
     if (x1 - x0 > 0.6f * vw) return 0;
@@ -468,7 +501,7 @@ static int joinable(const Box *a, const Box *b, float vw)
         if (!s_slide || ox + 2.0f >= 0.5f * (wa < wb ? wa : wb) || oy + 2.0f >= 0.5f * (ha < hb ? ha : hb)) return 1;
     }
     if (a->y1 - a->y0 > 64.0f || b->y1 - b->y0 > 64.0f) return 0;
-    return near_box(a, b) || near_box(b, a) ? 2 : 0;
+    return (near_box(a, b) || near_box(b, a)) && line_mates(a, b, v, qa, qb) ? 2 : 0;
 }
 
 /* XBOX_FIX_HUD_ANCHOR=1: the side of an element, by the third its centre
@@ -506,12 +539,18 @@ static int same_side(const Box *a, const Box *b, const View *v, int kind)
  * in common over 3/4 of the lower one, a glyph's gap apart at most. They
  * join first, whatever the thirds their own centres fall in, so that a wide
  * banner across x = 427 is one element before the sides are compared. */
-static int one_line(const Box *a, const Box *b)
+static int one_line(const Box *a, const Box *b, const View *v, int qa, int qb)
 {
     float ha = a->y1 - a->y0, hb = b->y1 - b->y0;
     float oy = (a->y1 < b->y1 ? a->y1 : b->y1) - (a->y0 > b->y0 ? a->y0 : b->y0);
-    if (ha > 64.0f || hb > 64.0f || oy < 0.75f * (ha < hb ? ha : hb)) return 0;
-    return near_box(a, b) || near_box(b, a);
+    float hmin = ha < hb ? ha : hb, hmax = ha < hb ? hb : ha;
+    if (oy < 0.75f * hmin) return 0;
+    /* taller than text: only pieces of alike heights, as a trick's points
+     * box at the top of its zoom (body and caps about 84 high; split for a
+     * few frames under the 64 limit). A tall thin bar (the Tricky gauge)
+     * never matches the text beside it. */
+    if (hmax > 64.0f && (hmax > 160.0f || hmax > 1.5f * hmin)) return 0;
+    return (near_box(a, b) || near_box(b, a)) && line_mates(a, b, v, qa, qb);
 }
 
 /* Anchor of a coordinate range [lo, hi] in the view's [o, o + len], by the
@@ -576,7 +615,7 @@ static void diag_record(uint32_t gfx, uint32_t obj, int h, const Box *b)
 static void work_out_list(uint32_t gfx, uint32_t base, uint32_t end)
 {
     static Box rb[MAX_REC], eb[MAX_REC];
-    static int slot[MAX_REC], par[MAX_REC];
+    static int slot[MAX_REC], par[MAX_REC], txt[MAX_REC];
     uint32_t r;
     int n = 0, i, j, ne = 0, changed, pass;
 
@@ -591,9 +630,14 @@ static void work_out_list(uint32_t gfx, uint32_t base, uint32_t end)
         if (rb[n].x1 - rb[n].x0 >= 0.9f * s_tag[h].view.w) continue;  /* full width (fades, wipes): stretched */
         slot[n] = h;
         par[n] = n;
-        if (s_diag >= 4)
-            fprintf(stderr, "[HUDREC] frame %u list %u rec %d seg %u %.1f..%.1f x %.1f..%.1f\n", s_frame, s_lists, n,
-                    s_tag[h].seg, rb[n].x0, rb[n].x1, rb[n].y0, rb[n].y1);
+        txt[n] = MEM32(MEM32(r)) == VT_RACE_QUADS;
+        if (s_diag >= 4 && (s_trlog <= 0 || (s_lists % (unsigned)s_trlog) == 0u))
+            fprintf(stderr, "[HUDREC] frame %u list %u rec %d seg %u %.1f..%.1f x %.1f..%.1f view %.0f,%.0f %.0fx%.0f"
+                    " r %08X %08X %08X %08X %08X %08X vt %08X\n", s_frame, s_lists, n,
+                    s_tag[h].seg, rb[n].x0, rb[n].x1, rb[n].y0, rb[n].y1,
+                    s_tag[h].view.x, s_tag[h].view.y, s_tag[h].view.w, s_tag[h].view.h,
+                    MEM32(r), MEM32(r + 4u), MEM32(r + 8u), MEM32(r + 12u), MEM32(r + 16u), MEM32(r + 20u),
+                    MEM32(MEM32(r)));
         n++;
     }
     /* Elements: records joined by nearness, until nothing joins any more
@@ -609,9 +653,16 @@ static void work_out_list(uint32_t gfx, uint32_t base, uint32_t end)
                 int kind;
                 if (ri == rj || s_tag[slot[ri]].seg != s_tag[slot[rj]].seg) continue;
                 if (pass == 0) {
-                    if (!one_line(&eb[ri], &eb[rj]) || eb[ri].x1 - eb[rj].x0 > 0.6f * s_tag[slot[i]].view.w ||
-                        eb[rj].x1 - eb[ri].x0 > 0.6f * s_tag[slot[i]].view.w) continue;
-                } else if (!(kind = joinable(&eb[ri], &eb[rj], s_tag[slot[i]].view.w))) continue;
+                    /* up to 0.9 of the 4:3 width: a trick's points box
+                     * zooms in at about 430 wide (body, caps and digits)
+                     * before it shrinks and flies to the score; at 0.6 it
+                     * came apart for those frames. Wider is full width
+                     * (stretched) anyway, and only pieces a glyph's gap
+                     * apart on one line join here. */
+                    float jw = join_width(&s_tag[slot[i]].view);
+                    if (!one_line(&eb[ri], &eb[rj], &s_tag[slot[i]].view, txt[ri], txt[rj]) || eb[ri].x1 - eb[rj].x0 > 0.9f * jw ||
+                        eb[rj].x1 - eb[ri].x0 > 0.9f * jw) continue;
+                } else if (!(kind = joinable(&eb[ri], &eb[rj], &s_tag[slot[i]].view, txt[ri], txt[rj]))) continue;
                 if (pass == 1 && (s_side || s_diag >= 3)) {
                     int ok = same_side(&eb[ri], &eb[rj], &s_tag[slot[i]].view, kind);
                     if (s_diag >= 3 && (!ok || side_of(eb[ri].x0, eb[ri].x1, 0.0f, 640.0f) != side_of(eb[rj].x0, eb[rj].x1, 0.0f, 640.0f) ||
@@ -623,6 +674,7 @@ static void work_out_list(uint32_t gfx, uint32_t base, uint32_t end)
                     if (s_side && !ok) continue;
                 }
                 par[rj] = ri;
+                txt[ri] = txt[ri] && txt[rj];
                 if (eb[rj].x0 < eb[ri].x0) eb[ri].x0 = eb[rj].x0;
                 if (eb[rj].x1 > eb[ri].x1) eb[ri].x1 = eb[rj].x1;
                 if (eb[rj].y0 < eb[ri].y0) eb[ri].y0 = eb[rj].y0;
